@@ -1,4 +1,11 @@
+INSTRUCOES_PUBLICACAO_GITHUB.md
 .env
+.clasp.json
+.clasprc.json
+credentials.json
+service-account.json
+token.json
+cookies.txt
 config.json
 data/
 __pycache__/

@@ -1,6 +1,6 @@
 # DVR Virtual — Google Colab & Máquina Local (Docker)
 
-DVR / NVR virtual open-source para **câmeras IP chinesas (YooSee e ICSee / DVRIP)** com visualização ao vivo no navegador, **áudio AAC**, **controle PTZ 360°**, **gravação em HD no Google Drive** e **acesso remoto via QR Code no celular**.
+DVR / NVR virtual *source-available* para **câmeras IP chinesas (YooSee e ICSee / DVRIP)** com visualização ao vivo no navegador, **áudio AAC**, **controle PTZ 360°**, **gravação em HD no Google Drive** e **acesso remoto via QR Code no celular**.
 
 > **Flexível para dois cenários:** este projeto é **adaptável tanto para rodar na nuvem pelo Google Colab** (zero hardware ligado além das câmeras e roteador) **quanto em uma máquina local via Docker** (ideal para operação contínua 24h, detecção de movimento e links QR persistentes).
 
@@ -115,3 +115,44 @@ Caso suas câmeras fiquem em outra residência ou você rode o DVR no Google Col
 - `Dockerfile` e `docker-compose.yml` — Stack Docker local (`dvr` + sidecar `warp`)
 - `config.example.json` e `.env.example` — Modelos de configuração (seus arquivos reais `config.json`, `.env` e `data/` ficam protegidos no `.gitignore`)
 - `conectar_drive.sh` — Assistente de linha de comando para autenticar o `rclone` com o Google Drive
+- `LICENSE` — Licença de Uso Pessoal e Não-Comercial (*Source-Available*)
+- `.github/FUNDING.yml` e `assets/pix-qrcode.svg` — Apoio ao projeto via Pix
+
+---
+
+## Aviso Legal e Atribuição de Marcas
+
+- **Uso Próprio e Educacional (*Bring Your Own Data / Storage*):** este projeto consiste exclusivamente em software de automação e visualização destinado ao **uso pessoal, doméstico ou educacional** sobre câmeras, redes e contas de armazenamento de propriedade do próprio usuário. O projeto **não hospeda, não distribui nem fornece** streams, servidores ou conteúdo de terceiros.
+- **Independência de Marcas e APIs:** este é um projeto independente, sem qualquer vínculo, afiliação ou endosso oficial da **Google** (Google Colab / Google Drive), **Cloudflare** (WARP / Cloudflare Tunnel), **YooSee**, **ICSee / XMeye**, **FFmpeg**, **go2rtc** ou **rclone**. Cada usuário deve autenticar suas próprias contas e credenciais localmente.
+
+---
+
+## Licença
+
+Este projeto é distribuído sob a **[Licença de Uso Pessoal e Não-Comercial (Source-Available)](./LICENSE)**.
+Uso pessoal e educacional gratuito; revenda, SaaS pago ou uso comercial/corporativo requerem autorização prévia do autor.
+
+---
+
+## Implantação, Consultoria & Licença Comercial
+
+Precisa deste projeto **instalado, adaptado ou integrado** na sua infraestrutura/ambiente, ou deseja adquirir uma licença para uso comercial/corporativo?
+
+- Entre em contato pelo perfil do GitHub: **[@dan1elmelo](https://github.com/dan1elmelo)** (LinkedIn e redes na bio).
+
+---
+
+## Apoie o Projeto (Pix)
+
+Se este projeto foi útil ou economizou tempo para você, considere apoiar o desenvolvimento contínuo com qualquer valor via **Pix**:
+
+<p align="center">
+  <img src="./assets/pix-qrcode.svg" alt="QR Code Pix — Apoie o projeto" width="200">
+</p>
+
+- **Chave Pix (Aleatória):** `32c0e07e-81f5-4f19-add2-93bea70a4f15`
+- **Pix Copia e Cola** *(clique no botão de copiar no canto do bloco abaixo)*:
+
+```text
+00020126580014BR.GOV.BCB.PIX013632c0e07e-81f5-4f19-add2-93bea70a4f155204000053039865802BR5920Daniel Pinto de Melo6009SAO PAULO62140510LBLcJYVXrq63046C01
+```
