@@ -1,0 +1,6 @@
+flask>=3.0.0
+requests[socks]>=2.31.0
+PySocks>=1.7.1
+gunicorn>=22.0.0
+numpy>=1.26.0
+segno>=1.6.0
