@@ -1491,6 +1491,7 @@ def camera_watchdog(cam):
         "name": cam["name"],
         "state": "pausada" if init_set["paused"] else "iniciando",
         "restarts": 0,
+        "stream_gen": 0,
         "last_error": "",
         "recording": init_set["record_mode"] != "off",
         "record_mode": init_set["record_mode"],
@@ -1501,6 +1502,7 @@ def camera_watchdog(cam):
         "motion_pct": 0.0,
         "motion_events": 0,
     }
+    consecutive_fails = 0
 
     while not STOP_EVENT.is_set():
         st = get_cam_setting(cam_id)
@@ -1564,6 +1566,8 @@ def camera_watchdog(cam):
         threading.Thread(target=read_stderr, args=(proc, last_err), daemon=True).start()
 
         start_ts = time.time()
+        online_since = 0.0
+        became_online = False
         intentional_stop = False
         while proc.poll() is None and not STOP_EVENT.is_set():
             cur_st = get_cam_setting(cam_id)
@@ -1577,6 +1581,12 @@ def camera_watchdog(cam):
             if os.path.exists(m3u8) and (time.time() - os.path.getmtime(m3u8)) < 18:
                 DVR_STATUS[cam_id]["state"] = "online"
                 DVR_STATUS[cam_id]["last_error"] = ""
+                if not became_online:
+                    became_online = True
+                    online_since = time.time()
+                    DVR_STATUS[cam_id]["stream_gen"] = DVR_STATUS[cam_id].get("stream_gen", 0) + 1
+                elif (time.time() - online_since) > 20:
+                    consecutive_fails = 0
             elif (time.time() - start_ts) > 35:
                 DVR_STATUS[cam_id]["state"] = "reconectando"
                 DVR_STATUS[cam_id]["last_error"] = "Stream sem novos frames há 35s"
@@ -1599,16 +1609,18 @@ def camera_watchdog(cam):
 
         if intentional_stop:
             # Reinicia imediatamente no novo modo ou entra em pausa sem contar como erro
+            consecutive_fails = 0
             continue
 
         DVR_STATUS[cam_id]["restarts"] += 1
+        consecutive_fails += 1
         if last_err:
             err_joined = " | ".join(last_err[-2:])[:220]
             DVR_STATUS[cam_id]["last_error"] = err_joined
             log.warning("[%s] FFmpeg saiu (reconexão #%d): %s", cam["name"], DVR_STATUS[cam_id]["restarts"], err_joined)
         DVR_STATUS[cam_id]["state"] = "reconectando"
-        # Backoff inteligente: se câmera DVRIP está bloqueada/falhando repetidamente, espera 30s (e respeita pausa imediata!)
-        wait_s = 30 if (cam.get("protocol") == "dvrip" and DVR_STATUS[cam_id]["restarts"] >= 2) else 5
+        # Backoff inteligente: espera apenas 2s em quedas pontuais; só sobe para 30s após 3 falhas consecutivas (lockout)
+        wait_s = 30 if (cam.get("protocol") == "dvrip" and consecutive_fails >= 3) else 2
         deadline_w = time.time() + wait_s
         while time.time() < deadline_w and not STOP_EVENT.is_set():
             if get_cam_setting(cam_id)["paused"]:
@@ -1660,10 +1672,15 @@ def init_cameras():
             log.info("✅ Proxy YooSee pronto para '%s' (%s:%s -> 127.0.0.1:%s/%s)", cam["name"], cam["host"], cam["port"], proxy_port, path)
 
     if go2rtc_streams:
-        yaml_lines = ["api:", "  listen: '127.0.0.1:1984'", "rtsp:", "  listen: '127.0.0.1:8554'", "log:", "  level: info", "streams:"]
+        yaml_lines = ["api:", "  listen: '127.0.0.1:1984'", "rtsp:", "  listen: '127.0.0.1:8554'", "log:", "  level: error", "streams:"]
         for cid, src in go2rtc_streams.items():
             yaml_lines.append(f'  {cid}: "{src}"')
         Path("/tmp/go2rtc.yaml").write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
+        try:
+            if os.path.isfile(GO2RTC_LOG_FILE) and os.path.getsize(GO2RTC_LOG_FILE) > 2 * 1024 * 1024:
+                os.replace(GO2RTC_LOG_FILE, GO2RTC_LOG_FILE + ".1")
+        except OSError:
+            pass
         go2rtc_log_fh = open(GO2RTC_LOG_FILE, "a", encoding="utf-8")
         GO2RTC_PROC = subprocess.Popen(
             ["go2rtc", "-config", "/tmp/go2rtc.yaml"],
@@ -2186,6 +2203,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <script>
     const players = {};
     const camPausedMap = {};
+    const camStateMap = {};
+    const lastStreamGen = {};
+    const retryTimers = {};
+    const lastTimeCheck = {};
     let camerasMeta = [];
     let camNameMap = {};
     let allRecordings = [];
@@ -2444,29 +2465,113 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     function stopPlayer(camId) {
+      if (retryTimers[camId]) { clearTimeout(retryTimers[camId]); delete retryTimers[camId]; }
+      delete lastTimeCheck[camId];
       if (players[camId]) { try { players[camId].destroy(); } catch (e) {} delete players[camId]; }
       const v = document.getElementById("vid-" + camId);
       if (v) { v.pause(); v.removeAttribute("src"); v.load(); }
+    }
+
+    function scheduleReload(camId, delayMs = 2500) {
+      if (camPausedMap[camId] || retryTimers[camId]) return;
+      retryTimers[camId] = setTimeout(() => {
+        delete retryTimers[camId];
+        initPlayer(camId);
+      }, delayMs);
     }
 
     function initPlayer(camId) {
       if (camPausedMap[camId]) { stopPlayer(camId); return; }
       const video = document.getElementById("vid-" + camId);
       if (!video) return;
-      if (players[camId]) { try { players[camId].destroy(); } catch (e) {} }
+      if (retryTimers[camId]) { clearTimeout(retryTimers[camId]); delete retryTimers[camId]; }
+      if (players[camId]) { try { players[camId].destroy(); } catch (e) {} delete players[camId]; }
+      lastTimeCheck[camId] = { t: -1, stuck: 0 };
       const src = "/hls/" + camId + "/index.m3u8?t=" + Date.now();
       if (Hls.isSupported()) {
-        const hls = new Hls({ liveSyncDurationCount: 2, liveMaxLatencyDurationCount: 5, enableWorker: true, lowLatencyMode: true });
+        const hls = new Hls({
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 8,
+          maxBufferLength: 16,
+          fragLoadingMaxRetry: 6,
+          manifestLoadingMaxRetry: 6,
+          enableWorker: true,
+          lowLatencyMode: true,
+        });
         hls.loadSource(src);
         hls.attachMedia(video);
         hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
-        hls.on(Hls.Events.ERROR, (ev, data) => { if (data.fatal && !camPausedMap[camId]) setTimeout(() => initPlayer(camId), 4000); });
+        hls.on(Hls.Events.ERROR, (ev, data) => {
+          if (!data.fatal || camPausedMap[camId]) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            try { hls.recoverMediaError(); return; } catch (e) {}
+          }
+          scheduleReload(camId, 2500);
+        });
         players[camId] = hls;
       } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.onerror = () => scheduleReload(camId, 2500);
+        video.onended = () => scheduleReload(camId, 1500);
         video.src = src;
         video.play().catch(() => {});
       }
     }
+
+    function toggleDesktopMute(camId) {
+      const v = document.getElementById("vid-" + camId);
+      const b = document.getElementById("dmute-" + camId);
+      if (!v) return;
+      v.muted = !v.muted;
+      if (!v.muted) v.play().catch(() => {});
+      if (b) b.textContent = v.muted ? "🔇" : "🔊";
+    }
+
+    function checkLiveHealth() {
+      if (document.hidden) return;
+      camerasMeta.forEach(c => {
+        const cid = c.id;
+        if (camPausedMap[cid] || camStateMap[cid] !== "online") return;
+        const v = document.getElementById("vid-" + cid);
+        if (!v) return;
+        const hls = players[cid];
+        // Se ficou atrasado >15s da ponta ao vivo, salta de volta para o ao vivo
+        if (hls && typeof hls.liveSyncPosition === "number" && hls.liveSyncPosition > 0 && v.currentTime > 0 && (hls.liveSyncPosition - v.currentTime) > 15) {
+          try { v.currentTime = hls.liveSyncPosition; v.play().catch(() => {}); } catch (e) {}
+          lastTimeCheck[cid] = { t: v.currentTime, stuck: 0 };
+          return;
+        }
+        const prev = lastTimeCheck[cid] || { t: -1, stuck: 0 };
+        if (v.ended || v.readyState < 2 || v.currentTime === prev.t) {
+          prev.stuck += 1;
+          if (prev.stuck >= 2) {
+            prev.stuck = 0;
+            initPlayer(cid);
+          }
+        } else {
+          prev.t = v.currentTime;
+          prev.stuck = 0;
+          if (v.paused) v.play().catch(() => {});
+        }
+        lastTimeCheck[cid] = prev;
+      });
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      camerasMeta.forEach(c => {
+        const cid = c.id;
+        if (camPausedMap[cid] || camStateMap[cid] !== "online") return;
+        const v = document.getElementById("vid-" + cid);
+        const hls = players[cid];
+        if (v && hls && typeof hls.liveSyncPosition === "number" && hls.liveSyncPosition > 0) {
+          try { v.currentTime = hls.liveSyncPosition; v.play().catch(() => {}); } catch (e) { initPlayer(cid); }
+        } else if (v && (v.ended || v.readyState < 2)) {
+          initPlayer(cid);
+        }
+      });
+    });
+
+    setInterval(checkLiveHealth, 5000);
 
     function reloadAllPlayers() { camerasMeta.forEach(c => { if (!camPausedMap[c.id]) initPlayer(c.id); }); }
 
@@ -2519,8 +2624,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     function updateCamCardControls(cam) {
       const wasPaused = !!camPausedMap[cam.id];
+      const prevGen = lastStreamGen[cam.id];
       camPausedMap[cam.id] = !!cam.paused;
+      camStateMap[cam.id] = cam.state;
       if (cam.paused && !wasPaused) stopPlayer(cam.id);
+
+      // Se o backend reiniciou o FFmpeg e a câmera voltou online com novo stream_gen, ressincroniza o HLS automaticamente!
+      if (!cam.paused && cam.state === "online" && cam.stream_gen > 0) {
+        if (prevGen !== undefined && cam.stream_gen !== prevGen) {
+          lastStreamGen[cam.id] = cam.stream_gen;
+          initPlayer(cam.id);
+        } else if (prevGen === undefined) {
+          lastStreamGen[cam.id] = cam.stream_gen;
+        }
+      }
 
       const b = document.getElementById("badge-" + cam.id);
       if (b) { b.textContent = cam.state; b.className = "badge " + cam.state; }
@@ -2680,6 +2797,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <div class="cam-footer">
                 <span id="meta-${cam.id}">Reconexões: ${cam.restarts}</span>
                 <div>
+                  <button class="btn sm" id="dmute-${cam.id}" title="Ativar/Desativar Som" onclick="toggleDesktopMute('${cam.id}')">🔇</button>
                   <button class="btn sm" title="Gerar QR Code só desta câmera para celular" onclick="openShareModal('${cam.id}')">📱 QR</button>
                   <button class="btn sm" onclick="initPlayer('${cam.id}')">↻</button>
                   <button class="btn sm" onclick="toggleFullscreen('${cam.id}')">⛶ Tela Cheia</button>
@@ -2958,6 +3076,7 @@ def api_status():
             "name": cam["name"],
             "state": st.get("state", "desconhecido"),
             "restarts": st.get("restarts", 0),
+            "stream_gen": st.get("stream_gen", 0),
             "last_error": st.get("last_error", ""),
             "recording": st.get("recording", False),
             "record_mode": cset["record_mode"],
@@ -3113,6 +3232,10 @@ SHARE_HTML_PAGE = r"""<!DOCTYPE html>
     const players = {};
     const retryTimers = {};
     const stallTimers = {};
+    const lastStreamGen = {};
+    const camStateMap = {};
+    const camPausedMap = {};
+    const lastTimeCheck = {};
     let camsMeta = [];
 
     function scheduleReload(camId, delayMs = 3000) {
@@ -3242,21 +3365,75 @@ SHARE_HTML_PAGE = r"""<!DOCTYPE html>
                 </div>
               </div>`;
             grid.appendChild(card);
+            lastStreamGen[c.id] = c.stream_gen || 0;
+            camStateMap[c.id] = c.state;
+            camPausedMap[c.id] = !!c.paused;
             if (!c.paused) initPlayer(c.id);
           });
         } else {
           data.cameras.forEach(c => {
+            camStateMap[c.id] = c.state;
+            camPausedMap[c.id] = !!c.paused;
             const b = document.getElementById("badge-" + c.id);
             if (b) { b.textContent = c.state; b.className = "badge " + c.state; }
             const inf = document.getElementById("info-" + c.id);
             if (inf) inf.textContent = c.paused ? "Câmera pausada pelo proprietário" : "Ao vivo";
+            if (!c.paused && c.state === "online" && c.stream_gen > 0 && lastStreamGen[c.id] !== c.stream_gen) {
+              lastStreamGen[c.id] = c.stream_gen;
+              initPlayer(c.id);
+            }
           });
         }
       } catch (e) {}
     }
 
+    function checkMobileLiveHealth() {
+      if (document.hidden) return;
+      camsMeta.forEach(c => {
+        const cid = c.id;
+        if (camPausedMap[cid] || camStateMap[cid] !== "online") return;
+        const v = document.getElementById("vid-" + cid);
+        if (!v) return;
+        const hls = players[cid];
+        if (hls && typeof hls.liveSyncPosition === "number" && hls.liveSyncPosition > 0 && v.currentTime > 0 && (hls.liveSyncPosition - v.currentTime) > 15) {
+          try { v.currentTime = hls.liveSyncPosition; v.play().catch(() => {}); } catch (e) {}
+          lastTimeCheck[cid] = { t: v.currentTime, stuck: 0 };
+          return;
+        }
+        const prev = lastTimeCheck[cid] || { t: -1, stuck: 0 };
+        if (v.ended || v.readyState < 2 || v.currentTime === prev.t) {
+          prev.stuck += 1;
+          if (prev.stuck >= 2) {
+            prev.stuck = 0;
+            initPlayer(cid);
+          }
+        } else {
+          prev.t = v.currentTime;
+          prev.stuck = 0;
+          if (v.paused) v.play().catch(() => {});
+        }
+        lastTimeCheck[cid] = prev;
+      });
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      camsMeta.forEach(c => {
+        const cid = c.id;
+        if (camPausedMap[cid] || camStateMap[cid] !== "online") return;
+        const v = document.getElementById("vid-" + cid);
+        const hls = players[cid];
+        if (v && hls && typeof hls.liveSyncPosition === "number" && hls.liveSyncPosition > 0) {
+          try { v.currentTime = hls.liveSyncPosition; v.play().catch(() => {}); } catch (e) { initPlayer(cid); }
+        } else if (v && (v.ended || v.readyState < 2)) {
+          initPlayer(cid);
+        }
+      });
+    });
+
     refresh();
-    setInterval(refresh, 6000);
+    setInterval(refresh, 5000);
+    setInterval(checkMobileLiveHealth, 5000);
   </script>
 </body>
 </html>"""
@@ -3351,6 +3528,7 @@ def share_watch_status(token):
             "id": cid,
             "name": cam["name"],
             "state": st.get("state", "desconhecido"),
+            "stream_gen": st.get("stream_gen", 0),
             "paused": cset["paused"],
             "has_ptz": allow_ptz and (cid in PTZ_CONTROLLERS),
         })
